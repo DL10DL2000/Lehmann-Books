@@ -1,0 +1,74 @@
+name: Download Lehmann Stories
+on:
+  workflow_dispatch:
+    inputs:
+      page_range:
+        description: 'טווח עמודים לגזירה מ-PDF (למשל 1-20, השאר ריק לכל הספר)'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+jobs:
+  download_stories:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install tools
+        run: pip install internetarchive beautifulsoup4 pypdf
+      - name: Search and Download Fiction Stories Only
+        env:
+          PAGE_RANGE: ${{ github.event.inputs.page_range }}
+        run: |
+          mkdir -p Stories_Only/PDF Stories_Only/TXT Stories_Only/Clipped_PDF
+          ia search '(creator:"Marcus Lehmann" OR title:"Marcus Lehmann") AND (title:"Vergangenheit" OR title:"Bostanai" OR title:"Joselmann" OR title:"Akiba" OR title:"Erzählung" OR title:"Novelle" OR title:"Roman" OR title:"Geschichte" OR title:"Esther") NOT title:"Sprüche" NOT title:"Väter"' --itemlist | head -n 15 | while read id; do
+            ia download "$id" --glob="*.pdf" --glob="*.txt" --destdir=Stories_Only/PDF --no-directories || true
+          done
+          python3 -c '
+          import os, glob
+          from pypdf import PdfReader, PdfWriter
+
+          page_range = os.environ.get("PAGE_RANGE", "").strip()
+          start_p, end_p = None, None
+          if "-" in page_range:
+              parts = page_range.split("-")
+              start_p, end_p = int(parts[0]) - 1, int(parts[1])
+
+          for path in glob.glob("Stories_Only/PDF/*"):
+              base = os.path.splitext(os.path.basename(path))[0]
+              if path.lower().endswith(".txt"):
+                  os.system(f"cp \"{path}\" \"Stories_Only/TXT/{base}.txt\"")
+              elif path.lower().endswith(".pdf"):
+                  try:
+                      reader = PdfReader(path)
+                      total = len(reader.pages)
+                      s = start_p if start_p is not None else 0
+                      e = min(end_p, total) if end_p is not None else total
+                      
+                      extracted = []
+                      for i in range(s, e):
+                          extracted.append(reader.pages[i].extract_text() or "")
+                      with open(f"Stories_Only/TXT/{base}.txt", "w", encoding="utf-8") as f:
+                          f.write("\n".join(extracted))
+                      
+                      if start_p is not None:
+                          writer = PdfWriter()
+                          for i in range(s, e):
+                              writer.add_page(reader.pages[i])
+                          with open(f"Stories_Only/Clipped_PDF/{base}_p{s+1}-{e}.pdf", "wb") as f:
+                              writer.write(f)
+                  except Exception as ex:
+                      print("Skipped PDF:", path, ex)
+          '
+      - name: Save to GitHub
+        run: |
+          git config user.name "BookBot"
+          git config user.email "bot@https://github.com"
+          git add Stories_Only
+          git commit -m "Added Lehmann fiction stories and PDFs" || exit 0
+          git push
