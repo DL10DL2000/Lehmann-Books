@@ -1,0 +1,76 @@
+name: Advanced Book Translator & Scriptwriter
+on:
+  workflow_dispatch:
+    inputs:
+      file_name:
+        description: 'שם הקובץ המדויק (למשל book.epub מתוך Original או book.txt מתוך TXT)'
+        required: true
+      action_type:
+        description: 'בחר: translate_epub או translate_txt או comic_script'
+        required: true
+        default: 'translate_txt'
+
+permissions:
+  contents: write
+
+jobs:
+  run_upgrade:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install Tools
+        run: pip install -U bbook_maker google-genai
+      - name: Execute Action
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          FILE_NAME: ${{ github.event.inputs.file_name }}
+          ACTION_TYPE: ${{ github.event.inputs.action_type }}
+        run: |
+          mkdir -p Hebrew_Books
+          if [ "$ACTION_TYPE" = "translate_epub" ]; then
+            bbook_maker --book_name "Lehmann_Books/Original/$FILE_NAME" \
+              --model gemini \
+              --gemini_key "$GEMINI_API_KEY" \
+              --language "Hebrew" \
+              --single_translate
+            mv Lehmann_Books/Original/*_bilingual.epub Hebrew_Books/ 2>/dev/null || true
+          else
+            python3 -c '
+          import os
+          from google import genai
+
+          client = genai.Client()
+          in_path = os.path.join("Lehmann_Books/TXT", os.environ["FILE_NAME"])
+          with open(in_path, "r", encoding="utf-8", errors="ignore") as f:
+              text = f.read()
+
+          chunks = [text[i:i+12000] for i in range(0, len(text), 12000)]
+          mode = os.environ["ACTION_TYPE"]
+          out_path = os.path.join("Hebrew_Books", f"{mode}_{os.environ[\"FILE_NAME\"]}")
+
+          prompt = (
+              "תרגם את הקטע הבא לעברית ספרותית תקנית, עשירה וקריאה. שמור על שמות הדמויות והאווירה ההיסטורית:\n\n"
+              if mode == "translate_txt" else
+              "עבד את הקטע הבא לתסריט קומיקס מפורט בעברית, מחולק לעמודים ופאנלים, כולל תיאור סצנה חזותי ובועות דיבור קצרות:\n\n"
+          )
+
+          with open(out_path, "w", encoding="utf-8") as out:
+              for idx, chunk in enumerate(chunks[:15]):
+                  resp = client.models.generate_content(
+                      model="gemini-2.5-flash",
+                      contents=prompt + chunk
+                  )
+                  out.write(f"\n--- חלק {idx+1} ---\n" + (resp.text or "") + "\n")
+          '
+          fi
+      - name: Save Results
+        run: |
+          git config user.name "BookBot"
+          git config user.email "bot@https://github.com"
+          git add .
+          git commit -m "Added translated book / comic script" || exit 0
+          git push
