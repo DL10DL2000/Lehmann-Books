@@ -1,0 +1,253 @@
+name: Download & Translate Foreign Comics
+
+on:
+  workflow_dispatch:
+    inputs:
+      search_query:
+        description: 'מילת חיפוש לקומיקס'
+        required: true
+        default: 'adventure comic'
+      item_id:
+        description: 'מזהה ספר מסוים ב-Internet Archive (רשות, עוקף חיפוש)'
+        required: false
+        default: ''
+      comics_count:
+        description: 'כמה קומיקסים שונים להוריד (ברירת מחדל 5)'
+        required: true
+        default: '5'
+      pages_count:
+        description: 'כמה עמודים ראשונים לתרגם (מומלץ 2-3 לבדיקה)'
+        required: true
+        default: '3'
+      output_format:
+        description: 'פורמט אריזה (none, cbz, pdf, both)'
+        required: true
+        default: 'both'
+      a5_duplex_pdf:
+        description: 'ליצור גם PDF חוברת A5 (true/false)'
+        required: false
+        default: 'false'
+
+permissions:
+  contents: write
+
+jobs:
+  translate_comic:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+
+      - name: Install tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y poppler-utils fonts-dejavu fonts-heebo fonts-assistant zip libraqm0 || sudo apt-get install -y poppler-utils fonts-dejavu zip libraqm0
+          pip install --upgrade pip
+          pip install pdf2image pillow google-genai requests
+
+      - name: Download and Translate Comic
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GEMINI_MODEL: ${{ vars.GEMINI_MODEL || 'gemini-3.8-flash' }}
+          QUERY: ${{ inputs.search_query }}
+          ITEM_ID: ${{ inputs.item_id }}
+          PAGES: ${{ inputs.pages_count }}
+          COMICS: ${{ inputs.comics_count }}
+          OUTPUT_FORMAT: ${{ inputs.output_format }}
+          A5_DUPLEX: ${{ inputs.a5_duplex_pdf }}
+        run: |
+          cat > translate_comic.py << 'PYEOF'
+          import glob, json, os, re, sys, zipfile
+          import requests
+          from google import genai
+          from google.genai import types
+          from pdf2image import convert_from_path
+          from PIL import Image, ImageDraw, ImageFont, features
+
+          if not os.environ.get("GEMINI_API_KEY"):
+              sys.exit("Missing GEMINI_API_KEY secret")
+
+          os.makedirs("Comics_Raw", exist_ok=True)
+          os.makedirs("Comics_Hebrew", exist_ok=True)
+
+          def allowed(doc):
+              lic = (doc.get("licenseurl") or "").lower()
+              year = doc.get("year") or 9999
+              try: year = int(str(year)[:4])
+              except: year = 9999
+              return ("publicdomain" in lic or "licenses/by/" in lic or "licenses/by-sa/" in lic or year <= 1930)
+
+          single_id = os.environ.get("ITEM_ID","").strip()
+          wanted = max(1, int(os.environ.get("COMICS","5")))
+          if single_id:
+              item_ids = [single_id]
+          else:
+              q = os.environ.get("QUERY","adventure comic")
+              params = {"q": f'({q}) AND mediatype:texts AND (subject:comic OR subject:comics)',
+                        "fl[]": ["identifier","licenseurl","year"], "rows": 100, "output": "json"}
+              r = requests.get("                                      ", params=params, timeout=60)
+              r.raise_for_status()
+              seen=set(); item_ids=[]
+              for d in r.json()["response"]["docs"]:
+                  if allowed(d) and d["identifier"] not in seen:
+                      seen.add(d["identifier"]); item_ids.append(d["identifier"])
+              if not item_ids:
+                  sys.exit("No public-domain / CC comic found for this search")
+              # keep extra candidates in case some have no PDF
+              item_ids = item_ids[:max(wanted*3, wanted)]
+          print("Candidates:", item_ids)
+
+          def process(item_id):
+              meta = requests.get(f"                             {item_id}", timeout=60)
+              meta.raise_for_status()
+              files = [f for f in meta.json().get("files",[]) if f["name"].lower().endswith(".pdf")]
+              if not files:
+                  print("Skip, no PDF:",item_id); return False
+              pdf_name = sorted(files, key=lambda f: int(f.get("size",0)), reverse=True)[0]["name"]
+              pdf_path = os.path.join("Comics_Raw", os.path.basename(pdf_name))
+              with requests.get(f"                             {item_id}/{pdf_name}", stream=True, timeout=300) as r:
+                  r.raise_for_status()
+                  with open(pdf_path,"wb") as out:
+                      for chunk in r.iter_content(1024*256): out.write(chunk)
+              if os.path.getsize(pdf_path) < 50000:
+                  print("Skip, PDF too small:",item_id); return False
+
+              slug = re.sub(r"[^A-Za-z0-9_-]+","_",item_id)[:40] or "comic"
+              book_dir = os.path.join("Comics_Hebrew", f"{slug}_{os.environ.get('GITHUB_RUN_ID','local')}")
+              images_dir = os.path.join(book_dir,"Images"); text_dir = os.path.join(book_dir,"Text")
+              os.makedirs(images_dir, exist_ok=True); os.makedirs(text_dir, exist_ok=True)
+
+              max_pages = max(1, int(os.environ.get("PAGES","3")))
+              pages = convert_from_path(pdf_path, first_page=1, last_page=max_pages, dpi=300)
+              if not pages: print("Skip, no pages:",item_id); return False
+
+              _fonts = glob.glob("/usr/share/fonts/**/Heebo*Bold*.ttf", recursive=True) + glob.glob("/usr/share/fonts/**/Assistant*Bold*.ttf", recursive=True) + glob.glob("/usr/share/fonts/**/Heebo*.ttf", recursive=True)
+              font_path = _fonts[0] if _fonts else "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
+              print("Font:", font_path)
+              has_raqm = features.check("raqm")
+              print("RAQM:", has_raqm)
+              client = genai.Client()
+              model = os.environ.get("GEMINI_MODEL","gemini-3.8-flash")
+
+              def display_text(s):
+                  # With RAQM, Pillow does bidi shaping itself. Without it, reverse Hebrew runs simply.
+                  return s if has_raqm else s[::-1]
+
+              def wrap(draw, text, font, max_w):
+                  lines=[]; cur=""
+                  for w in text.split():
+                      cand = (cur+" "+w).strip()
+                      if draw.textbbox((0,0), display_text(cand), font=font)[2] <= max_w or not cur:
+                          cur=cand
+                      else:
+                          lines.append(cur); cur=w
+                  if cur: lines.append(cur)
+                  return lines
+
+              PAGE_SCALE=[2.0]
+              def fit(draw, text, box_w, box_h):
+                  for size in range(int(30*PAGE_SCALE[0]), int(10*PAGE_SCALE[0]), -2):
+                      font=ImageFont.truetype(font_path,size)
+                      lines=wrap(draw,text,font,max(20,box_w-12))
+                      lh=int(size*1.35)
+                      if len(lines)*lh <= box_h-12:
+                          return font,lines,lh
+                  font=ImageFont.truetype(font_path,int(11*PAGE_SCALE[0]))
+                  return font,wrap(draw,text,font,max(20,box_w-12)),int(15*PAGE_SCALE[0])
+
+              translated=[]; script=[f"IA Item: {item_id}", f"Model: {model}"]
+              for idx,img in enumerate(pages,1):
+                  img=img.convert("RGB"); w,h=img.size; PAGE_SCALE[0]=max(1.0,w/1275.0)
+                  prompt=("Identify all speech bubbles and caption boxes in this comic page. "
+                          "Translate each text into natural, clear Hebrew. Return ONLY a JSON array "
+                          "of objects with keys 'box_2d' ([ymin,xmin,ymax,xmax] 0-1000) and 'hebrew'.")
+                  resp=client.models.generate_content(model=model, contents=[img,prompt],
+                      config=types.GenerateContentConfig(response_mime_type="application/json", temperature=0.2))
+                  bubbles=json.loads(resp.text)  # fail loudly on bad JSON
+                  if not isinstance(bubbles,list): raise ValueError("Gemini did not return a list")
+                  draw=ImageDraw.Draw(img); page_lines=[f"=== עמוד {idx} ==="]
+                  for b in bubbles:
+                      box=b.get("box_2d"); heb=(b.get("hebrew") or "").strip()
+                      if not box or len(box)!=4 or not heb: continue
+                      ymin,xmin,ymax,xmax=[float(v) for v in box]
+                      x1=max(0,int(xmin*w/1000)); y1=max(0,int(ymin*h/1000))
+                      x2=min(w,int(xmax*w/1000)); y2=min(h,int(ymax*h/1000))
+                      # enlarge box a little if text will not fit
+                      font,lines,lh=fit(draw,heb,x2-x1,y2-y1)
+                      need_h=len(lines)*lh+12
+                      if need_h>y2-y1:
+                          grow=min(need_h-(y2-y1), h-y2); y2+=grow
+                          font,lines,lh=fit(draw,heb,x2-x1,y2-y1)
+                      page_lines.append("- "+heb)
+                      draw.rounded_rectangle([x1,y1,x2,y2],radius=int(18*PAGE_SCALE[0]),fill="white",outline="black",width=max(2,int(2*PAGE_SCALE[0])))
+                      y=y1+6
+                      for line in lines:
+                          t=display_text(line); tw=draw.textbbox((0,0),t,font=font)[2]
+                          draw.text((max(x1+6,x2-6-tw),y),t,fill="black",font=font)
+                          y+=lh
+                  img.save(os.path.join(images_dir,f"page_{idx:03d}.jpg"),"JPEG",quality=90)
+                  translated.append(img); script.append("\n".join(page_lines))
+
+              open(os.path.join(text_dir,"hebrew_script.txt"),"w",encoding="utf-8").write("\n\n".join(script))
+              fmt=os.environ.get("OUTPUT_FORMAT","both").lower()
+              jpgs=sorted(glob.glob(os.path.join(images_dir,"*.jpg")))
+              if fmt in ("cbz","both"):
+                  with zipfile.ZipFile(os.path.join(book_dir,f"{slug}_hebrew.cbz"),"w",zipfile.ZIP_DEFLATED) as z:
+                      for p in jpgs: z.write(p,arcname=os.path.basename(p))
+              if fmt in ("pdf","both"):
+                  translated[0].save(os.path.join(book_dir,f"{slug}_hebrew.pdf"),"PDF",save_all=True,append_images=translated[1:],resolution=300.0)
+              if os.environ.get("A5_DUPLEX","false").lower()=="true":
+                  # booklet imposition: pad to multiple of 4, order last,first,second,second-last...
+                  imgs=list(translated)
+                  while len(imgs)%4: imgs.append(Image.new("RGB",imgs[0].size,"white"))
+                  order=[]
+                  lo,hi=0,len(imgs)-1
+                  while lo<hi:
+                      order += [hi,lo,lo+1,hi-1]; lo+=2; hi-=2
+                  a4_w,a4_h=3508,2480; half=a4_w//2; sheets=[]
+                  for i in range(0,len(order),2):
+                      sheet=Image.new("RGB",(a4_w,a4_h),"white")
+                      for side,pi in enumerate(order[i:i+2]):
+                          page=imgs[pi].copy(); page.thumbnail((half,a4_h),Image.Resampling.LANCZOS)
+                          sheet.paste(page,(side*half+(half-page.width)//2,(a4_h-page.height)//2))
+                      sheets.append(sheet)
+                  sheets[0].save(os.path.join(book_dir,f"{slug}_hebrew_A5_booklet.pdf"),"PDF",save_all=True,append_images=sheets[1:],resolution=300.0)
+              print("Done:",book_dir); return True
+
+          done=0; errors=[]
+          for _id in item_ids:
+              if done >= wanted: break
+              try:
+                  if process(_id): done+=1
+              except Exception as e:
+                  print("FAILED", _id, repr(e)); errors.append((_id,str(e)))
+          print(f"Finished {done}/{wanted} comics. Errors: {errors}")
+          if done==0:
+              sys.exit("No comic succeeded")
+          PYEOF
+          python3 translate_comic.py
+
+      - name: Upload artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Comics_Hebrew
+          path: Comics_Hebrew
+          if-no-files-found: warn
+
+      - name: Save to GitHub
+        run: |
+          git config user.name "BookBot"
+          git config user.email "bot@localhost"
+          git add Comics_Hebrew
+          if git diff --cached --quiet; then
+            echo "No changes to commit."
+            exit 0
+          fi
+          git commit -m "Translate comic to Hebrew"
+          git pull --rebase origin HEAD
+          git push
