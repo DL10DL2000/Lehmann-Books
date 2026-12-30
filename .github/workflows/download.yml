@@ -14,49 +14,32 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-      - name: Install libraries
-        run: pip install requests beautifulsoup4
-      - name: Download and organize books
+      - name: Install tools
+        run: pip install internetarchive beautifulsoup4
+      - name: Download books
         run: |
+          mkdir -p Lehmann_Books/Original Lehmann_Books/TXT
+          ia search 'creator:"Marcus Lehmann" OR title:"Marcus Lehmann"' --itemlist | head -n 40 | while read id; do
+            ia download "$id" --glob="*.txt" --glob="*.epub" --glob="*.htm*" --destdir=Lehmann_Books/Original --no-directories || true
+          done
           python3 -c '
-          import os, re, requests
+          import os, glob
           from bs4 import BeautifulSoup
-
-          os.makedirs("Lehmann_Books/TXT", exist_ok=True)
-          os.makedirs("Lehmann_Books/Original", exist_ok=True)
-
-          url = "https://archive.org[]=identifier,title,language&rows=60&output=json"
-          docs = requests.get(url).json().get("response", {}).get("docs", [])
-
-          for d in docs:
-              ident = d["identifier"]
-              raw_title = str(d.get("title", ident))
-              title = re.sub(r"[^\w\s-]", "", raw_title)[:50].strip().replace(" ", "_")
-              meta = requests.get(f"https://archive.org{ident}").json()
-              for f in meta.get("files", []):
-                  name = f.get("name", "")
-                  if name.endswith((".txt", ".epub", ".htm", ".html")) and not name.endswith("_meta.xml"):
-                      file_url = f"https://archive.org{ident}/{name}"
-                      ext = os.path.splitext(name)[1].lower()
-                      orig_path = f"Lehmann_Books/Original/{title}{ext}"
-                      txt_path = f"Lehmann_Books/TXT/{title}.txt"
-                      if not os.path.exists(txt_path):
-                          data = requests.get(file_url).content
-                          with open(orig_path, "wb") as fp:
-                              fp.write(data)
-                          if ext == ".txt":
-                              with open(txt_path, "wb") as fp:
-                                  fp.write(data)
-                          elif ext in (".htm", ".html"):
-                              soup = BeautifulSoup(data, "html.parser")
-                              with open(txt_path, "w", encoding="utf-8") as fp:
-                                  fp.write(soup.get_text("\n"))
-                          break
+          for path in glob.glob("Lehmann_Books/Original/*"):
+              base = os.path.splitext(os.path.basename(path))[0]
+              out = f"Lehmann_Books/TXT/{base}.txt"
+              if path.endswith(".txt"):
+                  os.system(f"cp \"{path}\" \"{out}\"")
+              elif path.endswith((".htm", ".html")):
+                  with open(path, "rb") as f:
+                      txt = BeautifulSoup(f.read(), "html.parser").get_text("\n")
+                  with open(out, "w", encoding="utf-8") as f:
+                      f.write(txt)
           '
-      - name: Save books to repository
+      - name: Save to GitHub
         run: |
           git config user.name "BookBot"
-          git config user.email "bot@github.com"
+          git config user.email "bot@https://github.com"
           git add .
-          git commit -m "Downloaded Lehmann books" || exit 0
+          git commit -m "Added Lehmann books" || exit 0
           git push
