@@ -1,0 +1,88 @@
+name: Jewish Story Adapter (Auto)
+on:
+  workflow_dispatch:
+    inputs:
+      author_or_topic:
+        description: 'שם סופר באנגלית (לדוגמה: Jules Verne, Walter Scott, Alexandre Dumas, Marcus Lehmann)'
+        required: true
+        default: 'Jules Verne'
+      output_style:
+        description: 'בחר: jewish_story (סיפור מותאם לסגנון יהודי) או comic_script (תסריט קומיקס יהודי)'
+        required: true
+        default: 'jewish_story'
+
+permissions:
+  contents: write
+
+jobs:
+  make_story:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install tools
+        run: pip install requests google-genai
+      - name: Download and Adapt Story
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          AUTHOR: ${{ github.event.inputs.author_or_topic }}
+          STYLE: ${{ github.event.inputs.output_style }}
+        run: |
+          python3 -c '
+          import os, re, requests
+          from google import genai
+
+          os.makedirs("My_Jewish_Stories", exist_ok=True)
+          author = os.environ["AUTHOR"].strip()
+          style = os.environ["STYLE"].strip()
+
+          # 1. Search clean typed books from Gutendex (Project Gutenberg)
+          res = requests.get("https://gutendex.com", params={"search": author}).json()
+          books = res.get("results", [])
+          if not books:
+              print("No books found for:", author)
+              exit(0)
+
+          # Pick the first available clean text book
+          book = books[0]
+          title = re.sub(r"[^\w\s-]", "", book["title"])[:40].strip().replace(" ", "_")
+          formats = book.get("formats", {})
+          txt_url = formats.get("text/plain; charset=utf-8") or formats.get("text/plain")
+          raw_text = requests.get(txt_url).text
+
+          # Skip Gutenberg header and take first 5 chapters (~60,000 chars)
+          start_idx = raw_text.find("*** START OF")
+          clean_text = raw_text[start_idx+100:start_idx+60100] if start_idx != -1 else raw_text[:60000]
+          chunks = [clean_text[i:i+12000] for i in range(0, len(clean_text), 12000)]
+
+          client = genai.Client()
+          out_file = f"My_Jewish_Stories/{style}_{title}.txt"
+
+          instruction = (
+              "אתה סופר יהודי בסגנון הרב מאיר להמן ושמואל ארגמן. קח את קטע הסיפור הבא, תרגם ועבד אותו לעברית ספרותית עשירה, "
+              "והתאם את השמות, הרקע, המושגים והערכים לסגנון יהודי-מסורתי מרתק ונקי, תוך שמירה על המתח וההרפתקה:\n\n"
+              if style == "jewish_story" else
+              "אתה תסריטאי קומיקס יהודי. קח את קטע הסיפור הבא, התאם אותו לעולם תוכן יהודי-היסטורי נקי ומרתק, "
+              "וכתוב ממנו תסריט קומיקס בעברית מחולק לעמודים ופאנלים עם תיאור ציור ובועות דיבור:\n\n"
+          )
+
+          with open(out_file, "w", encoding="utf-8") as f:
+              f.write(f"מקור: {book[\"title\"]} | סגנון: {style}\n" + "="*40 + "\n\n")
+              for i, chunk in enumerate(chunks):
+                  resp = client.models.generate_content(
+                      model="gemini-2.5-flash",
+                      contents=instruction + chunk
+                  )
+                  f.write(f"\n--- פרק {i+1} ---\n" + (resp.text or "") + "\n")
+          print("Saved successfully:", out_file)
+          '
+      - name: Save to GitHub
+        run: |
+          git config user.name "BookBot"
+          git config user.email "bot@localhost"
+          git add My_Jewish_Stories
+          git commit -m "Created adapted Jewish story" || exit 0
+          git push
